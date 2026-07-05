@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Worker</title>
+  <style>
+    /* Minimal styling — this page is rendered in a hidden WebView */
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script>
+    /**
+     * PDF Worker — runs inside a WebView in React Native.
+     *
+     * Protocol:
+     *   IN  (postMessage from RN):  { type: 'parse', data: '<base64-encoded PDF>' }
+     *   OUT (postMessage to RN):    { type: 'result', items: [...], pageWidth, pageHeight }
+     *                            or { type: 'error', message: string }
+     *
+     * Each text item has: { text, x, y, width, height }
+     * where x = transform[4], y = transform[5] from the PDF text item's transform matrix.
+     */
+
+    // Point pdf.js to its web worker (required for parsing)
+    pdfjsLib.GlobalWorkerOptions.workerSrc =
+      'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+    /**
+     * Parse a base64-encoded PDF and extract all text items with positions.
+     * We process ALL pages and aggregate the results, though CHARUSAT
+     * timetables are typically single-page.
+     */
+    async function parsePdf(base64Data) {
+      try {
+        // Decode base64 → Uint8Array
+        const raw = atob(base64Data);
+        const uint8 = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) {
+          uint8[i] = raw.charCodeAt(i);
+        }
+
+        const pdf = await pdfjsLib.getDocument({ data: uint8 }).promise;
+        const allItems = [];
+        let pageWidth = 0;
+        let pageHeight = 0;
+
+        for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+          const page = await pdf.getPage(pageNum);
+          const viewport = page.getViewport({ scale: 1.0 });
+
+          // Use dimensions from the first page (most timetables are single page)
+          if (pageNum === 1) {
+            pageWidth = viewport.width;
+            pageHeight = viewport.height;
+          }
+
+          const textContent = await page.getTextContent();
+
+          for (const item of textContent.items) {
+            // Skip empty text items
+            if (!item.str || item.str.trim() === '') continue;
+
+            // The transform is a 6-element matrix [a, b, c, d, tx, ty]
+            // tx (transform[4]) = x position, ty (transform[5]) = y position
+            const x = item.transform[4];
+            const y = item.transform[5];
+            const width = item.width;
+            const height = item.height;
+
+            allItems.push({
+              text: item.str,
+              x: Math.round(x * 100) / 100,
+              y: Math.round(y * 100) / 100,
+              width: Math.round(width * 100) / 100,
+              height: Math.round(height * 100) / 100,
+            });
+          }
+        }
+
+        // Send results back to React Native
+        sendToRN({
+          type: 'result',
+          items: allItems,
+          pageWidth: pageWidth,
+          pageHeight: pageHeight,
+        });
+      } catch (err) {
+        sendToRN({
+          type: 'error',
+          message: 'PDF parse failed: ' + (err.message || String(err)),
+        });
+      }
+    }
+
+    /**
+     * Send a message back to the React Native WebView host.
+     * window.ReactNativeWebView.postMessage is injected by react-native-webview.
+     */
+    function sendToRN(payload) {
+      if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+        window.ReactNativeWebView.postMessage(JSON.stringify(payload));
+      }
+    }
+
+    // Signal to RN that the worker is ready
+    sendToRN({ type: 'ready' });
+
+    /**
+     * Listen for messages from React Native.
+     * RN sends messages via injectJavaScript which posts to this window.
+     */
+    document.addEventListener('message', handleMessage);
+    window.addEventListener('message', handleMessage);
+
+    function handleMessage(event) {
+      try {
+        const msg = typeof event.data === 'string'
+          ? JSON.parse(event.data)
+          : event.data;
+
+        if (msg && msg.type === 'parse' && msg.data) {
+          parsePdf(msg.data);
+        }
+      } catch (e) {
+        sendToRN({
+          type: 'error',
+          message: 'Message handling error: ' + (e.message || String(e)),
+        });
+      }
+    }
+  </script>
+</body>
+</html>
